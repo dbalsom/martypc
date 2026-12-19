@@ -151,6 +151,10 @@ name = "ibm_xebec"
         [[overlay.hdc.drive]]
         format = "Mfm"
         vhd = "xebec20MB.vhd"
+        # Optional IBM/Xebec media delays, independent of VHD capacity.
+        # Omit for instant media. ST-412 estimates seek and rotation at
+        # 3600 RPM with a 6:1 interleave on 17-sector tracks.
+        # timing = "ST-412"
 
 # Video overlays normally replace the configured adapter list. The MDA and Hercules overlays are
 # indexed so they can replace the primary adapter by default or be appended as secondary adapters.

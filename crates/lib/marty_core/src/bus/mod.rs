@@ -1182,7 +1182,12 @@ impl BusInterface {
             match hdc_config.hdc_type {
                 HardDiskControllerType::IbmXebec => {
                     // TODO: Get the correct drive type from the specified VHD...?
-                    let hdc = HardDiskController::new(2);
+                    let mut hdc = HardDiskController::new(2);
+                    for (id, drive) in hdc_config.drive.iter().flatten().enumerate() {
+                        if let Some(timing) = drive.timing {
+                            hdc.set_drive_timing(id, timing)?;
+                        }
+                    }
                     // Add HDC ports to io_map
                     add_io_device!(self, hdc, IoDeviceType::HardDiskController);
                     self.hdc = Some(Box::new(hdc));

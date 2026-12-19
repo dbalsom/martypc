@@ -45,6 +45,7 @@ use crate::{
     bus::IoDevice,
     cpu_common::LogicAnalyzer,
     device_types::{geometry::DriveGeometry, hdc::HardDiskFormat},
+    machine_types::HardDriveTiming,
     vhd::VirtualHardDisk,
 };
 
@@ -216,6 +217,9 @@ pub struct HardDisk {
     max_heads: u8,
     max_sectors: u8,
     sector_buf: Vec<u8>,
+    timing: Option<HardDriveTiming>,
+    // The DMA cursor can point one sector past the last physical access.
+    media_cylinder: u16,
     vhd: Option<VirtualHardDisk>,
 }
 
@@ -229,8 +233,35 @@ impl HardDisk {
             max_heads: 0,
             max_sectors: 0,
             sector_buf: vec![0; SECTOR_SIZE],
+            timing: None,
+            media_cylinder: 0,
             vhd: None,
         }
+    }
+
+    /// Return the guest time in microseconds when the seek or sector transfer ends.
+    fn media_ready_at(&mut self, start: f64, cylinder: u16, sector: Option<u8>) -> f64 {
+        let Some(HardDriveTiming::St412) = self.timing else {
+            return start;
+        };
+        let distance = f64::from(self.media_cylinder.abs_diff(cylinder));
+        self.media_cylinder = cylinder;
+        // Approximate ST-412 burst seeks including settling (about 85 ms
+        // average, 205 ms full stroke over 305 cylinders). No head-switch cost.
+        let mut arrival = start;
+        if distance > 0.0 {
+            arrival += 15_000.0 + 1_850.0 * distance.sqrt() + 517.0 * distance;
+        }
+        let Some(sector) = sector else {
+            return arrival;
+        };
+
+        // The spindle keeps turning during seeks, DMA and guest processing.
+        // IBM XT: 3600 RPM, 17 sectors/track, 6:1 interleave, zero-based CHS.
+        const REV_US: f64 = 60_000_000.0 / 3600.0;
+        const SLOT_US: f64 = REV_US / 17.0;
+        let slot_start = f64::from((u16::from(sector) * 6) % 17) * SLOT_US;
+        arrival + (slot_start - arrival).rem_euclid(REV_US) + SLOT_US
     }
 
     pub fn get_next_sector(&self, cylinder: u16, head: u8, sector: u8) -> (u16, u8, u8) {
@@ -322,6 +353,7 @@ pub struct HardDiskController {
     dreq_active: bool,
 
     state_accumulator: f64,
+    media_ready_us: f64,
 }
 
 impl Default for HardDiskController {
@@ -377,6 +409,7 @@ impl Default for HardDiskController {
             dreq_active: false,
 
             state_accumulator: 0.0,
+            media_ready_us: 0.0,
         }
     }
 }
@@ -402,6 +435,7 @@ impl HardDiskController {
         self.send_dreq = false;
         self.state = State::Reset;
         self.state_accumulator = 0.0;
+        self.media_ready_us = 0.0;
 
         self.receiving_dcb = false;
         self.command = Command::None;
@@ -411,6 +445,32 @@ impl HardDiskController {
 
     pub fn drive_ct(&self) -> usize {
         self.drive_ct
+    }
+
+    /// Opt a drive into mechanical delays. The default is immediate media access.
+    pub fn set_drive_timing(&mut self, drive_id: usize, timing: HardDriveTiming) -> Result<(), ControllerError> {
+        if drive_id >= self.drive_ct {
+            return Err(ControllerError::InvalidDevice);
+        }
+        let drive = self.drives.get_mut(drive_id).ok_or(ControllerError::InvalidDevice)?;
+        drive.timing = Some(timing);
+        Ok(())
+    }
+
+    fn media_busy(&self) -> bool {
+        self.state_accumulator < self.media_ready_us
+    }
+
+    // A full sector buffer has to drain to disk (write) or refill (read)
+    // before another DMA byte can be serviced.
+    fn wait_for_sector(&mut self, dma: &mut dma::DMAController) {
+        let drive = &mut self.drives[self.drive_select];
+        self.media_ready_us = drive.media_ready_at(self.state_accumulator, drive.cylinder, Some(drive.sector));
+        if self.media_busy() {
+            dma.clear_service(HDC_DMA);
+            self.dreq_active = false;
+            self.send_dreq = self.operation_status.dma_bytes_left > 0;
+        }
     }
 
     pub fn get_supported_formats(&self) -> Vec<HardDiskFormat> {
@@ -440,6 +500,7 @@ impl HardDiskController {
             self.drives[drive_id].max_cylinders = vhd.max_cylinders as u16;
             self.drives[drive_id].max_heads = vhd.max_heads as u8;
             self.drives[drive_id].max_sectors = vhd.max_sectors as u8;
+            self.drives[drive_id].media_cylinder = 0;
             self.drives[drive_id].vhd = Some(vhd);
 
             // Set the DIP switches for the type of hard disk.
@@ -545,6 +606,9 @@ impl HardDiskController {
     ///
     /// Sense Bytes can be read after a Request Sense command, or the Status Byte otherwise
     pub fn handle_data_register_read(&mut self) -> u8 {
+        if self.media_busy() {
+            return 0;
+        }
         let mut byte = 0;
 
         match self.state {
@@ -587,7 +651,9 @@ impl HardDiskController {
         );
 
         // Write to mask register puts us in Waiting For Command state
-        self.state = State::WaitingForCommand;
+        if !self.media_busy() {
+            self.state = State::WaitingForCommand;
+        }
     }
 
     /// Handle reading the Data Control Block and accepting the variable number of bytes
@@ -595,6 +661,9 @@ impl HardDiskController {
     ///
     /// The 3 by 5 bit match statements match the 3 bit 'command class' and 5 bit command fields.
     pub fn handle_data_register_write(&mut self, byte: u8, bus: &mut BusInterface) {
+        if self.media_busy() {
+            return;
+        }
         // Transition from other states. It's possible that we don't check the error code
         // after an operation
         if let State::HaveCommandStatus = self.state {
@@ -793,6 +862,9 @@ impl HardDiskController {
     }
 
     pub fn handle_status_register_read(&mut self) -> u8 {
+        if self.media_busy() {
+            return R1_STATUS_BUS | R1_STATUS_BUSY;
+        }
         let mut out_byte;
 
         out_byte = match self.state {
@@ -955,6 +1027,8 @@ impl HardDiskController {
             self.operation_status.block_n = 0;
             self.operation_status.dma_bytes_left = xfer_size;
             self.operation_status.dma_byte_count = 0;
+            self.media_ready_us =
+                self.drives[self.drive_select].media_ready_at(self.state_accumulator, dcb.c, Some(dcb.s));
 
             self.state = State::ExecutingCommand;
             self.send_dreq = true;
@@ -1036,6 +1110,7 @@ impl HardDiskController {
             self.drives[self.drive_select].head = dcb.h;
             // Seek does not specify a sector - we can only seek to the first sector on a track
             self.drives[self.drive_select].sector = 0;
+            self.media_ready_us = self.drives[dcb.drive_select].media_ready_at(self.state_accumulator, dcb.c, None);
 
             self.set_error(OperationError::NoError, dcb.drive_select);
         }
@@ -1066,6 +1141,16 @@ impl HardDiskController {
 
         // Set failure status if no drive is present
         if self.drive_present(dcb.drive_select) {
+            let drive = &mut self.drives[dcb.drive_select];
+            if drive.timing.is_some() {
+                let (mut c, mut h, mut s) = (dcb.c, dcb.h, dcb.s);
+                let mut ready = self.state_accumulator;
+                for _ in 0..dcb.block_count {
+                    ready = drive.media_ready_at(ready, c, Some(s));
+                    (c, h, s) = drive.get_next_sector(c, h, s);
+                }
+                self.media_ready_us = ready;
+            }
             self.set_error(OperationError::NoError, dcb.drive_select);
         }
         else {
@@ -1197,6 +1282,10 @@ impl HardDiskController {
         // Get the drive number from DCB
         let cmd_bytes = &self.data_register_in;
         let drive_select = (cmd_bytes[0] >> 5) & 0x01;
+        let drive = &mut self.drives[drive_select as usize];
+        if drive.vhd.is_some() {
+            self.media_ready_us = drive.media_ready_at(self.state_accumulator, 0, None);
+        }
 
         self.last_error = OperationError::NoError;
         self.send_interrupt = true;
@@ -1357,6 +1446,9 @@ impl HardDiskController {
                     self.drives[self.drive_select].head = new_h;
                     self.drives[self.drive_select].sector = new_s;
                     self.operation_status.buffer_idx = 0;
+                    if self.operation_status.dma_bytes_left > 0 {
+                        self.wait_for_sector(dma);
+                    }
 
                     match &mut self.drives[self.drive_select].vhd {
                         Some(vhd) => {
@@ -1425,6 +1517,7 @@ impl HardDiskController {
 
                 // Filled the sector buffer, write it to disk
                 if self.operation_status.buffer_idx == SECTOR_SIZE {
+                    self.wait_for_sector(dma);
                     match &mut self.drives[self.drive_select].vhd {
                         Some(vhd) => {
                             match vhd.write_sector(
@@ -1498,6 +1591,23 @@ impl HardDiskController {
 
     /// Run the HDC device.
     pub fn run(&mut self, dma: &mut dma::DMAController, bus: &mut BusInterface, us: f64) {
+        if self.clear_interrupt {
+            bus.pic_mut().as_mut().unwrap().clear_interrupt(HDC_IRQ);
+            self.clear_interrupt = false;
+            self.interrupt_active = false;
+        }
+
+        if self.clear_dreq {
+            dma.clear_service(HDC_DMA);
+            self.clear_dreq = false;
+            self.dreq_active = false;
+        }
+
+        self.state_accumulator += us;
+        if self.media_busy() {
+            return;
+        }
+
         // Handle interrupts
         if self.send_interrupt {
             if self.irq_enabled {
@@ -1513,25 +1623,11 @@ impl HardDiskController {
             }
         }
 
-        if self.clear_interrupt {
-            bus.pic_mut().as_mut().unwrap().clear_interrupt(HDC_IRQ);
-            self.clear_interrupt = false;
-            self.interrupt_active = false;
-        }
-
         if self.send_dreq {
             dma.request_service(HDC_DMA);
             self.send_dreq = false;
             self.dreq_active = true;
         }
-
-        if self.clear_dreq {
-            dma.clear_service(HDC_DMA);
-            self.clear_dreq = false;
-            self.dreq_active = false;
-        }
-
-        self.state_accumulator += us;
 
         // Process any running Operations
         match self.state {
@@ -1565,5 +1661,132 @@ impl HardDiskController {
                 // Unhandled state
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        machine_config::{get_machine_descriptor, MachineConfiguration},
+        machine_types::MachineType,
+    };
+
+    // Use the public command interface and guest time, not the host clock.
+    fn setup() -> (Box<HardDiskController>, BusInterface) {
+        let mut bus = BusInterface::default();
+        let config = MachineConfiguration {
+            machine_type: MachineType::Ibm5160,
+            hdc: Some(toml::from_str(
+                r#"
+                type = "IbmXebec"
+                [[drive]]
+                timing = "ST-412"
+                [[drive]]
+                format = "Mfm"
+                "#,
+            ).unwrap()),
+            ..Default::default()
+        };
+        bus.install_devices(
+            get_machine_descriptor(config.machine_type).unwrap(),
+            &config,
+            #[cfg(feature = "sound")]
+            &Default::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        let mut hdc = bus.hdc_mut().take().unwrap();
+        hdc.set_vhd(0, VirtualHardDisk::in_memory(306, 4, 17)).unwrap();
+        (hdc, bus)
+    }
+
+    fn command(hdc: &mut HardDiskController, bus: &mut BusInterface, bytes: [u8; 6]) {
+        hdc.handle_mask_register_write(ENABLE_IRQ_MASK | ENABLE_DMA_MASK);
+        for byte in bytes {
+            hdc.handle_data_register_write(byte, bus);
+        }
+    }
+
+    #[test]
+    fn seek_and_recalibrate_delay_irq_only_on_the_configured_drive() {
+        let (mut hdc, mut bus) = setup();
+        hdc.set_vhd(1, VirtualHardDisk::in_memory(306, 4, 17)).unwrap();
+        let mut dma = bus.dma_mut().take().unwrap();
+        command(&mut hdc, &mut bus, [0x0b, 0x20, 0, 1, 0, 0]);
+        hdc.run(&mut dma, &mut bus, 1.0);
+        assert_ne!(hdc.handle_status_register_read() & R1_STATUS_INT, 0);
+        hdc.handle_data_register_read();
+
+        for opcode in [0x0b, 0x01] {
+            command(&mut hdc, &mut bus, [opcode, 0, 0, 1, 0, 0]);
+            hdc.run(&mut dma, &mut bus, 17_000.0);
+            assert_eq!(hdc.handle_status_register_read(), R1_STATUS_BUSY | R1_STATUS_BUS);
+            hdc.run(&mut dma, &mut bus, 1_000.0);
+            assert_ne!(hdc.handle_status_register_read() & R1_STATUS_INT, 0);
+            hdc.handle_data_register_read();
+        }
+    }
+
+    #[test]
+    fn read_dma_waits_for_each_interleaved_sector() {
+        let (mut hdc, mut bus) = setup();
+        let dma = bus.dma_mut().as_mut().unwrap();
+        dma.handle_channel_mode_register_write(0x47);
+        dma.handle_wc_port_write(HDC_DMA, 0xff);
+        dma.handle_wc_port_write(HDC_DMA, 0x03);
+        command(&mut hdc, &mut bus, [0x08, 0, 0, 0, 2, 0]);
+        let mut dma = bus.dma_mut().take().unwrap();
+
+        // Sector zero finishes after one slot (~980 us), sector one after
+        // seven slots (~6863 us), including the time consumed by DMA.
+        hdc.run(&mut dma, &mut bus, 970.0);
+        assert_eq!(dma.get_dma_transfer_address(HDC_DMA), 0);
+        hdc.run(&mut dma, &mut bus, 15.0);
+        for _ in 1..SECTOR_SIZE {
+            hdc.run(&mut dma, &mut bus, 1.0);
+        }
+        hdc.run(&mut dma, &mut bus, 5300.0);
+        assert_eq!(dma.get_dma_transfer_address(HDC_DMA), SECTOR_SIZE);
+        hdc.run(&mut dma, &mut bus, 100.0);
+        assert_eq!(dma.get_dma_transfer_address(HDC_DMA), SECTOR_SIZE + 1);
+        for _ in 0..SECTOR_SIZE {
+            hdc.run(&mut dma, &mut bus, 1.0);
+        }
+        assert_ne!(hdc.handle_status_register_read() & R1_STATUS_INT, 0);
+    }
+
+    #[test]
+    fn write_completion_waits_for_media_after_dma_terminal_count() {
+        let (mut hdc, mut bus) = setup();
+        let dma = bus.dma_mut().as_mut().unwrap();
+        dma.handle_channel_mode_register_write(0x4b);
+        dma.handle_wc_port_write(HDC_DMA, 0xff);
+        dma.handle_wc_port_write(HDC_DMA, 0x01);
+        command(&mut hdc, &mut bus, [0x0a, 0, 1, 0, 1, 0]);
+        let mut dma = bus.dma_mut().take().unwrap();
+        for _ in 0..SECTOR_SIZE {
+            hdc.run(&mut dma, &mut bus, 1.0);
+        }
+        assert!(dma.check_terminal_count(HDC_DMA));
+        hdc.run(&mut dma, &mut bus, 6300.0);
+        assert_eq!(hdc.handle_status_register_read(), R1_STATUS_BUSY | R1_STATUS_BUS);
+        hdc.run(&mut dma, &mut bus, 100.0);
+        assert_ne!(hdc.handle_status_register_read() & R1_STATUS_INT, 0);
+    }
+
+    #[test]
+    fn reset_cancels_pending_verify_across_a_cylinder_boundary() {
+        let (mut hdc, mut bus) = setup();
+        let mut dma = bus.dma_mut().take().unwrap();
+        // C0/H3/S16 to C1/H0/S0 includes a seek as well as rotation.
+        command(&mut hdc, &mut bus, [0x05, 3, 16, 0, 2, 0]);
+        hdc.run(&mut dma, &mut bus, 20_000.0);
+        assert_eq!(hdc.handle_status_register_read(), R1_STATUS_BUSY | R1_STATUS_BUS);
+        hdc.reset();
+        assert_eq!(hdc.handle_status_register_read(), 0);
+        hdc.run(&mut dma, &mut bus, RESET_DELAY_US);
+        assert_eq!(hdc.handle_status_register_read(), R1_STATUS_BUSY | R1_STATUS_BUS | R1_STATUS_REQ);
     }
 }

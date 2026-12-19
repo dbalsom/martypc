@@ -42,6 +42,7 @@ use crate::{
         FloppyDriveType,
         HardDiskControllerType,
         HardDriveFormat,
+        HardDriveTiming,
         MachineType,
         ParallelControllerType,
         SerialControllerType,
@@ -260,6 +261,7 @@ pub struct HardDriveConfig {
     pub hd_type: Option<u32>,
     pub format: Option<HardDriveFormat>,
     pub vhd: Option<String>,
+    pub timing: Option<HardDriveTiming>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
