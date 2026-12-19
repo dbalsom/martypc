@@ -1514,6 +1514,13 @@ impl TGACard {
         (0xB0u8..=0xDFu8).contains(&glyph)
     }
 
+    // The 6845 raster counter is five bits wide, but the glyph tables have only
+    // nine rows. Preserve box extensions and use the blank ninth row for overflow.
+    #[inline]
+    fn glyph_row_index(glyph: u8, row: usize) -> usize {
+        row.min(if Self::is_box_char(glyph) { 7 } else { 8 })
+    }
+
     /// Set the character attributes for the current character.
     /// This applies to text mode only, but is computed in all modes at appropriate times.
     fn set_char_addr(&mut self, cpu_mem: &[u8]) {
@@ -1539,14 +1546,12 @@ impl TGACard {
     /// Get the 64-bit value representing the specified row of the specified character
     /// glyph in high-resolution text mode.
     #[inline]
-    pub fn get_hchar_glyph_row(&self, glyph: usize, mut row: usize) -> u64 {
+    pub fn get_hchar_glyph_row(&self, glyph: usize, row: usize) -> u64 {
         if self.cur_blink && !self.text_blink_state && self.is_blink_enabled() {
             CGA_COLORS_U64[self.cur_bg as usize]
         }
         else {
-            if TGACard::is_box_char(glyph as u8) {
-                row = if row > 7 { 7 } else { row };
-            }
+            let row = Self::glyph_row_index(glyph as u8, row);
             let glyph_row_base = TGA_HIRES_GLYPH_TABLE[glyph & 0xFF][row];
 
             // Combine glyph mask with foreground and background colors.
@@ -1558,15 +1563,13 @@ impl TGACard {
     /// Get a tuple of 64-bit values representing the specified row of the specified character
     /// glyph in low-resolution (40-column) mode.
     #[inline]
-    pub fn get_mchar_glyph_rows(&self, glyph: usize, mut row: usize) -> (u64, u64) {
+    pub fn get_mchar_glyph_rows(&self, glyph: usize, row: usize) -> (u64, u64) {
         if self.cur_blink && !self.text_blink_state && self.is_blink_enabled() {
             let glyph = CGA_COLORS_U64[self.cur_bg as usize];
             (glyph, glyph)
         }
         else {
-            if TGACard::is_box_char(glyph as u8) {
-                row = if row > 7 { 7 } else { row };
-            }
+            let row = Self::glyph_row_index(glyph as u8, row);
             let glyph_row_base_0 = TGA_LOWRES_GLYPH_TABLE[glyph & 0xFF][0][row];
             let glyph_row_base_1 = TGA_LOWRES_GLYPH_TABLE[glyph & 0xFF][1][row];
 
@@ -2503,5 +2506,46 @@ impl TGACard {
     pub fn cpu_memmut<'a>(&'a self, cpumem: &'a mut [u8]) -> &'a mut [u8] {
         let start = self.aperture_base + self.cpu_page_offset;
         cpumem[start..start + self.page_size].as_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tall_text_cells_render_in_both_column_modes() {
+        let mut card = TGACard {
+            subtype: VideoCardSubType::IbmPCJr,
+            cur_fg: 15,
+            cur_bg: 1,
+            ..Default::default()
+        };
+        card.crtc.write_register_direct(CrtcRegister::HorizontalTotalR0, 3);
+        card.crtc.write_register_direct(CrtcRegister::MaximumScanlineAddressR9, 31);
+
+        for row in 0..32 {
+            assert_eq!(card.crtc.vlc(), row);
+            for glyph in [b'A', 0xDB] {
+                card.cur_char = glyph;
+                card.rba = 0;
+                card.draw_text_mode_hchar();
+                card.rba = 8;
+                card.draw_text_mode_mchar();
+
+                let pixels = &card.buf[card.back_buf][..24];
+                if row >= 8 {
+                    // Ordinary text uses the background; the solid block continues.
+                    let color = if glyph == 0xDB { card.cur_fg } else { card.cur_bg };
+                    assert_eq!(pixels, &[color; 24]);
+                }
+                for x in 0..8 {
+                    assert_eq!(&pixels[8 + 2 * x..10 + 2 * x], &[pixels[x]; 2]);
+                }
+            }
+            for _ in 0..4 {
+                card.crtc.tick();
+            }
+        }
     }
 }
