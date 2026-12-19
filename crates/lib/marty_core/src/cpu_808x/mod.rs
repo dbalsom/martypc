@@ -494,7 +494,7 @@ pub struct Intel808x {
     ea_opr: u16, // Operand loaded by EALOAD. Masked to 8 bits as appropriate.
 
     intr: bool,         // State of INTR line
-    intr_pending: bool, // INTR line active and not processed
+    intr_pending: bool, // Request RPTI for INTR or NMI
     in_int: bool,
     int_count: u64,
     iret_count: u64,
@@ -646,6 +646,7 @@ pub struct Intel808x {
 
     nmi: bool,           // Status of NMI line.
     nmi_triggered: bool, // Has NMI been edge-triggered?
+    nmi_pending:   bool, // Accepted NMI edge awaiting INT 2
 
     halt_resume_delay: u32,
     int_flags: Vec<u8>,
@@ -955,6 +956,7 @@ impl Intel808x {
         self.opcode0_counter = 0;
         self.interrupt_inhibit = false;
         self.intr_pending = false;
+        self.nmi_pending = false;
         self.in_int = false;
         self.is_error = false;
         self.instruction_history.clear();

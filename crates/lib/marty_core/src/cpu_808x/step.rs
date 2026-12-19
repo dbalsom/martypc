@@ -303,7 +303,7 @@ impl Intel808x {
     /// This function is meant to be called after devices are run after an instruction.
     ///
     /// Normally, this function will fetch the first byte of the next instruction.
-    /// Running devices can generate interrupts. If the INTR line is set by a device,
+    /// Running devices can generate interrupts. If INTR or NMI is pending,
     /// we do not want to fetch the next byte - we want to jump directly into the
     /// interrupt routine - *unless* we are in a REP, in which case we set a flag
     /// so that the interrupt execution can occur on the next call to step() to simulate
@@ -324,13 +324,23 @@ impl Intel808x {
         self.device_cycles = 0;
 
         if self.nmi && self.bus.nmi_enabled() && !self.nmi_triggered {
-            // NMI takes priority over trap and INTR.
+            // Unlike INTR, an accepted NMI must survive the line going low during RPTI.
+            self.nmi_triggered = true;
+            self.nmi_pending = true;
+        }
+
+        // NMI takes priority over trap and INTR.
+        if self.nmi_pending && self.in_rep {
+            // Let the string instruction save its restart IP and leave REP before INT 2.
+            self.intr_pending = true;
+        }
+        else if self.nmi_pending {
             if self.halted {
                 // Resume from halt on interrupt
                 self.resume();
             }
             log::debug!("Triggered NMI!");
-            self.nmi_triggered = true;
+            self.nmi_pending = false;
             self.int2();
             did_nmi = true;
             step_result = StepResult::Call(CpuAddress::Segmented(self.cs, self.ip()));
@@ -655,5 +665,91 @@ impl Intel808x {
             _ => {}
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        cpu_common::{builder::CpuBuilder, Cpu, CpuAddress, CpuType, Register16::*},
+        machine_config::{get_machine_descriptor, MachineConfiguration},
+        machine_types::MachineType,
+    };
+
+    #[test]
+    fn nmi_during_rep_movsw() {
+        interrupt_rep(0xA5, 3587, true);
+    }
+
+    #[test]
+    fn nmi_pulse_during_rep_stosw() {
+        interrupt_rep(0xAB, 7579, false);
+    }
+
+    fn interrupt_rep(opcode: u8, remaining: u16, hold_nmi: bool) {
+        let mut cpu = CpuBuilder::new().with_cpu_type(CpuType::Intel8088).build().unwrap();
+        let mut config = MachineConfiguration {
+            machine_type: MachineType::IbmPCJr,
+            ..Default::default()
+        };
+        config.memory.conventional.size = 0x20000;
+        let bus = cpu.bus_mut();
+        bus.install_devices(
+            get_machine_descriptor(config.machine_type).unwrap(),
+            &config,
+            #[cfg(feature = "sound")]
+            &Default::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        bus.io_write_u8(0xA0, 0x80, 0, None); // Enable PCjr NMI
+        bus.copy_from(&[0xF3, opcode, 0x90], 0x100, 0, false).unwrap();
+        bus.copy_from(&[0, 2, 0, 0], 2 * 4, 0, false).unwrap();
+        // INT 2: MOV BX,CX; INC DX; IRET. Record progress and count handler entries.
+        bus.copy_from(&[0x89, 0xCB, 0x42, 0xCF], 0x200, 0, false).unwrap();
+        let count = remaining + 1;
+        let expected = [0x5A, 0xA5].repeat(usize::from(count));
+        bus.copy_from(&expected, 0x1000, 0, false).unwrap();
+        cpu.set_reset_vector(CpuAddress::Segmented(0, 0x100));
+        cpu.reset();
+        cpu.set_register16(SP, 0xFFFE);
+        cpu.set_register16(AX, 0xA55A);
+        cpu.set_register16(CX, count);
+        cpu.set_register16(SI, 0x1000);
+        cpu.set_register16(DI, 0x5000);
+
+        cpu.step(false).unwrap();
+        assert_eq!(cpu.get_register16(CX), remaining);
+        cpu.set_nmi(true);
+        cpu.step_finish(None).unwrap();
+        if !hold_nmi {
+            cpu.set_nmi(false);
+        }
+
+        // Allow one REP iteration to reach RPTI, then execute the handler through INC DX.
+        for _ in 0..3 {
+            if cpu.get_register16(DX) != 0 {
+                break;
+            }
+            cpu.step(false).unwrap();
+            cpu.step_finish(None).unwrap();
+        }
+        assert_eq!(cpu.get_register16(DX), 1);
+        let saved_count = cpu.get_register16(BX);
+        assert!((remaining - 1..=remaining).contains(&saved_count));
+        assert_eq!(cpu.get_register16(CX), saved_count);
+
+        cpu.step(false).unwrap(); // IRET
+        cpu.step_finish(None).unwrap();
+        assert_eq!(cpu.get_ip(), 0x100);
+        for _ in 0..saved_count {
+            cpu.step(false).unwrap();
+            cpu.step_finish(None).unwrap();
+        }
+        assert_eq!(cpu.get_register16(DX), 1);
+        assert_eq!(cpu.get_register16(CX), 0);
+        assert_eq!(cpu.get_register16(DI), 0x5000 + 2 * count);
+        assert_eq!(cpu.bus_mut().get_slice_at(0x5000, expected.len()), expected);
     }
 }
