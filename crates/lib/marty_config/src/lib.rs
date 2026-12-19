@@ -802,6 +802,41 @@ mod tests {
     }
 
     #[test]
+    fn starting_in_turbo_mode_matches_switching_to_turbo_for_cga_wait_states() {
+        use marty_core::{
+            machine::{ExecutionControl, MachineBuilder, MachineRomManifest},
+            machine_config::MachineConfiguration,
+            machine_types::MachineType,
+        };
+
+        let mut config: ConfigFileParams = toml::from_str(include_str!("../../../../install/martypc.toml")).unwrap();
+        config.machine.no_roms = true;
+        config.machine.turbo = true;
+        let mut machine = MachineBuilder::new()
+            .with_core_config(Box::new(&config))
+            .with_machine_config(&MachineConfiguration {
+                machine_type: MachineType::Ibm5160,
+                video: vec![toml::from_str("type = 'CGA'").unwrap()],
+                ..Default::default()
+            })
+            .with_roms(MachineRomManifest::new())
+            .build()
+            .unwrap();
+
+        // Apply each clock change without advancing the CGA raster.
+        let mut control = ExecutionControl::new();
+        let initial = machine.bus_mut().get_read_wait(0xB8000, 0).unwrap();
+        machine.set_turbo_mode(false);
+        machine.run(0, &mut control);
+        let normal = machine.bus_mut().get_read_wait(0xB8000, 0).unwrap();
+        machine.set_turbo_mode(true);
+        machine.run(0, &mut control);
+        let turbo = machine.bus_mut().get_read_wait(0xB8000, 0).unwrap();
+        assert!(turbo > normal);
+        assert_eq!(initial, turbo);
+    }
+
+    #[test]
     fn initial_emulator_speed_defaults_to_normal_speed() {
         let config_without_initial_speed = include_str!("../../../../install/martypc.toml")
             .lines()
