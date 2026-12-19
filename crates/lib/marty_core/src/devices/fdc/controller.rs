@@ -807,6 +807,7 @@ impl FloppyController {
         }
 
         self.phase = ControllerPhase::CommandPhase;
+        self.busy = false;
         self.status_byte = 0;
         self.drive_select = 0;
         self.drive_status.fill(InternalDriveStatus::default());
@@ -2452,6 +2453,28 @@ mod tests {
 
         assert!(matches!(fdc.operation, Operation::Reset));
         assert!(fdc.active_operation.is_some());
+    }
+
+    #[test]
+    fn pcjr_reset_with_an_unread_result_clears_controller_busy() {
+        let mut fdc = FloppyController::new(FdcType::IbmPCJrNec, Vec::new());
+        let mut dma = dma::DMAController::new();
+        let mut bus = BusInterface::default();
+
+        // Leave the SENSE DRIVE STATUS result unread, as when a guest
+        // resets the controller instead of draining an interrupted transfer.
+        fdc.handle_data_register_write(0x04);
+        fdc.handle_data_register_write(0);
+        assert_eq!(
+            fdc.read_main_status_register(),
+            FDC_STATUS_MRQ | FDC_STATUS_DIO | FDC_STATUS_FDC_BUSY
+        );
+
+        fdc.handle_dor_write_jr(0);
+        fdc.handle_dor_write_jr(DOR_JRFDC_RESET);
+        fdc.run(&mut dma, &mut bus, FDC_RESET_TIME);
+
+        assert_eq!(fdc.read_main_status_register(), FDC_STATUS_MRQ);
     }
 
     #[test]
