@@ -306,6 +306,15 @@ impl VHDFileFooter {
 }
 
 impl VirtualHardDisk {
+    #[cfg(test)]
+    pub(crate) fn in_memory(c: u16, h: u8, s: u8) -> Self {
+        let footer = VHDFileFooter::new(c, h, s, Uuid::nil());
+        let size = footer.current_size as usize;
+        let mut bytes = vec![0; size + VHD_FOOTER_LEN];
+        VHDFileFooter::make_vhd_footer_bytes(&mut bytes[size..], footer);
+        Self::parse(Box::new(std::io::Cursor::new(bytes)), false).unwrap()
+    }
+
     pub fn parse(mut vhd_file: Box<dyn VhdIO>, read_only: bool) -> Result<VirtualHardDisk, anyhow::Error> {
         let vhd_file_size = vhd_file.seek(SeekFrom::End(0))?;
 

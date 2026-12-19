@@ -303,6 +303,13 @@ pub enum HardDriveFormat {
     Rll,
 }
 
+/// Mechanical timing profile, independent of the mounted VHD geometry.
+#[derive(Copy, Clone, Debug, Deserialize, Eq, PartialEq)]
+pub enum HardDriveTiming {
+    #[serde(rename = "ST-412")]
+    St412,
+}
+
 #[derive(Copy, Clone, Debug, Deserialize, Eq, PartialEq)]
 pub enum SerialControllerType {
     IbmAsync,
