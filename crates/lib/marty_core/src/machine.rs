@@ -1294,6 +1294,7 @@ impl Machine {
 
     fn set_cpu_factor(&mut self, new_factor: ClockFactor) {
         self.cpu_factor = new_factor;
+        self.bus_mut().set_cpu_factor(new_factor);
         let mhz = match self.cpu_factor {
             ClockFactor::Divisor(n) => self.machine_desc.system_crystal / (n as f64),
             ClockFactor::Multiplier(n) => self.machine_desc.system_crystal * (n as f64),
@@ -1344,9 +1345,8 @@ impl Machine {
         let mut instr_count = 0;
 
         // Update cpu factor.
-        if let Some(new_factor) = self.next_cpu_factor {
+        if let Some(new_factor) = self.next_cpu_factor.take() {
             self.set_cpu_factor(new_factor);
-            self.bus_mut().set_cpu_factor(new_factor);
         }
 
         // Don't run this iteration if we're pending a ROM reload
