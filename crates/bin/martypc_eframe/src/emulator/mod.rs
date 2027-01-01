@@ -449,6 +449,17 @@ impl Emulator {
     /// Images are mounted in the order they are specified, starting with the first hard disk controller, and first
     /// hard disk, and continuing until all images are mounted, or there are no more hard disks.
     pub fn mount_vhds(&mut self) -> Result<Vec<MountInfo>, Error> {
+        #[cfg(target_arch = "wasm32")]
+        if let Some((name, disk)) = crate::wasm::boot_disk::selected()? {
+            let xt = self
+                .machine
+                .xtide_mut()
+                .as_mut()
+                .ok_or_else(|| anyhow::anyhow!("XT-IDE required"))?;
+            xt.set_vhd(0, disk).map_err(|e| anyhow::anyhow!("Cannot attach VHD: {e}"))?;
+            self.gui.local_boot_disk = true;
+            return Ok(vec![MountInfo { index: 0, name }]);
+        }
         // First, retrieve the list of VHD images specified in the machine configuration.
         let mut vhd_names: Vec<Option<String>> = self.get_vhds_from_machine();
         let machine_max = vhd_names.len();

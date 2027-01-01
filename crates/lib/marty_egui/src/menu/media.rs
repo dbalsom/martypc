@@ -42,6 +42,19 @@ impl GuiState {
                 self.event_queue.send(GuiEvent::RescanMediaFolders);
             }
 
+            #[cfg(target_arch = "wasm32")]
+            if self.local_boot_disk {
+                if ui.button("Download VHD")
+                    .on_hover_text("Shut down the guest first to flush pending writes. Downloads a copy of drive 0.")
+                    .clicked() {
+                    self.event_queue.send(GuiEvent::DownloadBootVHD);
+                    ui.close();
+                }
+                if let Some(name) = self.hdds.first().and_then(|disk| disk.filename()) {
+                    ui.weak(format!("Drive 0: {}", name));
+                }
+                ui.separator();
+            }
             self.workspace_window_open_button(ui, GuiWindow::FloppyViewer, true, true);
             for i in 0..self.floppy_drives.len() {
                 self.draw_floppy_menu(ui, i);
@@ -52,6 +65,10 @@ impl GuiState {
             }
 
             for i in 0..self.hdds.len() {
+                #[cfg(target_arch = "wasm32")]
+                if i == 0 && self.local_boot_disk {
+                    continue; // The launcher's disk stays attached for this session.
+                }
                 self.draw_hdd_menu(ui, i);
             }
 

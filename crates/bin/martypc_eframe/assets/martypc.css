@@ -597,3 +597,31 @@ canvas {
         transition: none;
     }
 }
+
+.start-launcher { margin-block: auto; }
+.boot-disk { width: min(94vw, 534px); margin-top: 4px; font-size: 14px; }
+.boot-disk div { display: flex; justify-content: center; gap: 10px; align-items: center; }
+#vhd_choose { min-width: auto; padding: 7px 14px; }
+#vhd_name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; max-width: 53%; }
+#vhd_status { font-size: 13px; color: #e2daf7; line-height: 1.4; margin: 8px 0 0; }
+#vhd_status.problem { color: #ffcca8; }
+#vhd_clear { font: 22px/1 sans-serif; background: transparent; border: 0; color: #e2daf7; cursor: pointer; }
+#vhd_clear:hover { color: white; }
+#vhd_choose:disabled, .start-button:disabled { opacity: .55; cursor: default; }
+@media (max-height: 780px) { .web-footer { display: none; } }
+@media (max-height: 880px) {
+    .start-brand-logo { width: min(54vw, 49vh, 430px); }
+    .carousel-stage { height: clamp(155px, 26vh, 224px); }
+    .start-overlay { padding-block: 12px 28px; }
+    .system-options { min-height: 64px; }
+    .system-details { margin-top: 8px; }
+}
+@media (max-height: 725px) {
+    .start-brand-logo { width: min(55vw, 40vh); }
+    .carousel-instructions { display: none; }
+    .start-title { margin-top: 6px; }
+    .start-overlay { padding-block: 10px; }
+}
+
+.boot-disk div { flex-wrap: wrap; }
+#vhd_name { width: 100%; max-width: 350px; }

@@ -68,6 +68,8 @@
 
     <script src="assets/carousel.js?v=9" defer></script>
 
+    <script src="assets/boot_disk.js" defer></script>
+    <link data-trunk rel="copy-file" href="assets/boot_disk.js" data-target-path="assets"/>
     <link data-trunk rel="css" href="assets/martypc.css"/>
 </head>
 
@@ -127,6 +129,16 @@
                 </label>
             </div>
         </div>
+
+        <section class="boot-disk" aria-label="Boot disk">
+            <div>
+                <input type="file" id="vhd_input" accept=".vhd" hidden>
+                <button class="system-options-select" id="vhd_choose" type="button" disabled>Upload VHD</button>
+                <span id="vhd_name" hidden></span>
+                <button id="vhd_clear" type="button" aria-label="Clear selection" title="Use default disk" hidden>×</button>
+            </div>
+            <p id="vhd_status" role="status"></p>
+        </section>
 
         <!-- main.rs attaches the WASM startup handler to this element. -->
         <button class="start-button" id="start_logo" type="button" disabled>Loading systems…</button>

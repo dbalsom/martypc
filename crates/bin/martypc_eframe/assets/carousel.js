@@ -333,6 +333,7 @@ function renderSystemDetails() {
 }
 
 function renderStartButton() {
+    window.renderBootDisk?.();
     elements.startButton.textContent = `Start ${activeSystem().name}`;
 }
 
@@ -633,6 +634,7 @@ window.martyReturnToLauncher = returnToLauncher;
 
 function updateStartButtonAvailability() {
     elements.startButton.disabled = state.systems.length === 0 || !state.wasmReady;
+    window.renderBootDisk?.();
 }
 
 function handleWasmReady() {
