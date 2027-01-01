@@ -25,6 +25,7 @@
     --------------------------------------------------------------------------
 */
 
+pub mod boot_disk;
 pub mod file_open;
 pub mod file_save;
 pub mod util;

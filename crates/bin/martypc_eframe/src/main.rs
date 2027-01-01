@@ -235,6 +235,10 @@ fn main() {
         .expect("Failed to add event listener");
     closure.forget(); // Prevent the closure from being dropped
 
+    start_logo
+        .set_attribute("data-xtide-formats", &martypc_eframe::wasm::boot_disk::geometries())
+        .expect("Failed to initialize the XT-IDE format list");
+
     // The carousel and WASM initialize independently. Only advertise WASM readiness after the
     // launch handler exists so an early click doesn't hang
     start_logo

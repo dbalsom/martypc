@@ -238,6 +238,8 @@ pub enum GuiEvent {
     LoadQuickCassette(usize),
     EjectCassette,
     CassetteDeck(CassetteDeckEvent),
+    #[cfg(target_arch = "wasm32")]
+    DownloadBootVHD,
     LoadVHD(usize, usize),
     DetachVHD(usize),
     CreateVHD(VhdCreateRequest),
